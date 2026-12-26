@@ -2,7 +2,7 @@
 //
 //   PbEnsemblePlayerTest.exe                       Kern, Processor, Zustand (ohne fremde Plugins)
 //   PbEnsemblePlayerTest.exe <a.vst3> <b.vst3> ... echte VST3-Instrumente in den Slots
-//   ... --ensemble | --editor | --load | --cpu     nur dieser Teil (--cpu öffnet kurz ein Fenster)
+//   ... --ensemble | --link | --settling | --editor | --load | --cpu     nur dieser Teil (--cpu öffnet kurz ein Fenster)
 //
 // Exit-Code 0 = alles bestanden.
 
@@ -1168,6 +1168,23 @@ namespace
 
     MemoryBlock stateOf (ens::Processor& p)     { MemoryBlock m; p.getStateInformation (m); return m; }
 
+    constexpr int settleMs = 10000;
+
+    /** Wartet, bis ein Zustand da ist (langsame Rechner brauchen länger), und prüft, dass er dann auch bleibt. */
+    void settles (std::function<bool()> state, const String& what)
+    {
+        const auto t0 = Time::getMillisecondCounter();
+        bool ok = waitFor (state, settleMs);
+        const auto took = Time::getMillisecondCounter() - t0;
+        const auto end = Time::getMillisecondCounter() + 150u;
+        while (ok && Time::getMillisecondCounter() < end)
+        {
+            pumpMessages (10);
+            ok = state();
+        }
+        check (ok, what + (took > 500 ? " (erst nach " + String ((int) took) + " ms)" : String()));
+    }
+
     void testEnsemble (const File& folder)
     {
         title ("Gemeinsames Ensemble");
@@ -1182,21 +1199,18 @@ namespace
             set (*a, "hall", (float) hallChurch);
             set (*a, "decay", 140.0f);
             a->startEnsemble();
-            pumpMessages (100);
+            waitFor ([&] { return b->openEnsembles().size() == 1; }, settleMs);
             const auto open = b->openEnsembles();
             check (open.size() == 1 && String::fromUTF8 (open[0].name) == "Streicher" && open[0].players == 1, "offenes Ensemble steht in der Liste");
             b->joinEnsemble (open.empty() ? 0 : open[0].id);
-            pumpMessages (100);
-            check (a->leadsEnsemble() && ! b->leadsEnsemble() && a->ensemblePlayers().size() == 2 && b->ensemblePlayers().size() == 2, "beigetreten: beide sehen zwei Player, der erste führt");
-            check (roundToInt (b->hallValue (fieldHall)) == hallChurch && b->hallValue (fieldDecay) == 140.0f && b->hallValue (fieldMode) > 0.5f && get (*b, "hall") == (float) hallConcert,
+            settles ([&] { return a->leadsEnsemble() && ! b->leadsEnsemble() && a->ensemblePlayers().size() == 2 && b->ensemblePlayers().size() == 2; }, "beigetreten: beide sehen zwei Player, der erste führt");
+            settles ([&] { return roundToInt (b->hallValue (fieldHall)) == hallChurch && b->hallValue (fieldDecay) == 140.0f && b->hallValue (fieldMode) > 0.5f && get (*b, "hall") == (float) hallConcert; },
                    "der zweite nutzt den geteilten Saal, seine eigenen Parameter bleiben");
             b->setHallValue (fieldHall, (float) hallClub);
             b->setHallValue (fieldDistance, 9.0f);
-            pumpMessages (150);
-            check (get (*a, "hall") == (float) hallClub && std::abs (get (*a, "distance") - 9.0f) < 0.05f && roundToInt (b->hallValue (fieldHall)) == hallClub, "Saal vom zweiten Player aus ändern: der führende übernimmt");
+            settles ([&] { return get (*a, "hall") == (float) hallClub && std::abs (get (*a, "distance") - 9.0f) < 0.05f && roundToInt (b->hallValue (fieldHall)) == hallClub; }, "Saal vom zweiten Player aus ändern: der führende übernimmt");
             b->presets().loadFactory (6);
-            pumpMessages (150);
-            check (get (*a, "hall") == (float) hallScoring && roundToInt (b->hallValue (fieldHall)) == hallScoring, "Preset im zweiten Player stellt den gemeinsamen Saal um");
+            settles ([&] { return get (*a, "hall") == (float) hallScoring && roundToInt (b->hallValue (fieldHall)) == hallScoring; }, "Preset im zweiten Player stellt den gemeinsamen Saal um");
 
             // fremde Gruppe verschieben
             b->loadSample (3, cello);
@@ -1208,32 +1222,44 @@ namespace
             pb::pro::Session::of (*b);      // entsteht sonst erst mit dem Fenster
             for (int i = 1; i <= 5; ++i)
             {
-                a->getLink().requestMove (other, { 3, true, secHorns, 0.05f * (float) i, 0.02f, 77, i == 5 });
+                a->requestMove (other, { 3, true, secHorns, 0.05f * (float) i, 0.02f, 77, i == 5 });
                 pumpMessages (50);
             }
-            check (roundToInt (get (*b, "s4_section")) == secHorns && std::abs (get (*b, "s4_dx") - 0.25f) < 0.01f, "Gruppe eines anderen Players verschieben kommt dort an");
+            settles ([&] { return roundToInt (get (*b, "s4_section")) == secHorns && std::abs (get (*b, "s4_dx") - 0.25f) < 0.01f; }, "Gruppe eines anderen Players verschieben kommt dort an");
             pb::pro::Session::of (*b).undo();
-            pumpMessages (50);
-            check (roundToInt (get (*b, "s4_section")) == secCello && std::abs (get (*b, "s4_dx")) < 0.01f, "dort ist es ein einziger Undo-Schritt");
+            settles ([&] { return roundToInt (get (*b, "s4_section")) == secCello && std::abs (get (*b, "s4_dx")) < 0.01f; }, "dort ist es ein einziger Undo-Schritt");
+
+            // zwei Player bitten im selben Augenblick, und viele Saal-Änderungen auf einmal: nichts darf verloren gehen
+            auto d = makePlayer();
+            d->joinEnsemble (a->getLink().ensemble());
+            b->loadSample (5, horn);
+            settles ([&] { return d->ensemblePlayers().size() == 3 && a->ensemblePlayers().size() == 3; }, "ein dritter Player kommt dazu");
+            a->requestMove (other, { 3, true, secBrass, 0.11f, 0.03f, 501, true });
+            d->requestMove (other, { 5, true, secChoir, -0.12f, 0.04f, 502, true });
+            settles ([&] { return roundToInt (get (*b, "s4_section")) == secBrass && std::abs (get (*b, "s4_dx") - 0.11f) < 0.01f
+                                  && roundToInt (get (*b, "s6_section")) == secChoir && std::abs (get (*b, "s6_dx") + 0.12f) < 0.01f; }, "zwei Player verschieben gleichzeitig etwas im dritten: beides kommt an");
+            d->setHallValue (fieldHall, (float) hallAuditorium);
+            for (int i = 0; i < 60; ++i)
+                d->setHallValue (fieldDistance, 3.0f + 0.1f * (float) i);
+            settles ([&] { return get (*a, "hall") == (float) hallAuditorium && std::abs (get (*a, "distance") - 8.9f) < 0.05f; }, "Saal wählen und sofort lange an einem Regler ziehen: beides kommt an");
+            d->setHallValue (fieldHall, (float) hallScoring);
+            settles ([&] { return get (*a, "hall") == (float) hallScoring; }, "Saal wieder zurück");
+            d = nullptr;
+            settles ([&] { return a->ensemblePlayers().size() == 2; }, "der dritte geht");
 
             // zweites Ensemble stört nicht
             c->startEnsemble();
-            pumpMessages (100);
-            check (a->openEnsembles().size() == 2 && a->ensemblePlayers().size() == 2 && c->ensemblePlayers().size() == 1, "zwei Ensembles nebeneinander bleiben getrennt");
+            settles ([&] { return a->openEnsembles().size() == 2 && a->ensemblePlayers().size() == 2 && c->ensemblePlayers().size() == 1; }, "zwei Ensembles nebeneinander bleiben getrennt");
             c->setHallValue (fieldHall, (float) hallOpenAir);
-            pumpMessages (80);
-            check (roundToInt (b->hallValue (fieldHall)) == hallScoring, "der Saal des einen ändert den anderen nicht");
+            settles ([&] { return roundToInt (b->hallValue (fieldHall)) == hallScoring; }, "der Saal des einen ändert den anderen nicht");
 
             // Führung: der erste geht
             a->leaveEnsemble();
-            pumpMessages (200);
-            check (b->leadsEnsemble() && b->ensemblePlayers().size() == 1 && get (*b, "hall") == (float) hallScoring, "führender Player verlässt: der andere übernimmt den Saal");
+            settles ([&] { return b->leadsEnsemble() && b->ensemblePlayers().size() == 1 && get (*b, "hall") == (float) hallScoring; }, "führender Player verlässt: der andere übernimmt den Saal");
             a->joinEnsemble (b->getLink().ensemble());
-            pumpMessages (100);
-            check (! a->leadsEnsemble() && a->ensemblePlayers().size() == 2, "wieder beitreten: ordnet sich ein");
+            settles ([&] { return ! a->leadsEnsemble() && a->ensemblePlayers().size() == 2; }, "wieder beitreten: ordnet sich ein");
             b = nullptr;
-            pumpMessages (200);
-            check (a->leadsEnsemble(), "führender Player gelöscht: der andere übernimmt");
+            settles ([&] { return a->leadsEnsemble(); }, "führender Player gelöscht: der andere übernimmt");
             a->leaveEnsemble();
             check (! a->isInEnsemble() && get (*a, "hall") == (float) hallScoring, "verlassen: der Saal bleibt als eigener");
         }
@@ -1326,8 +1352,7 @@ namespace
             a->startEnsemble();
             b->joinEnsemble (a->getLink().ensemble());
             playTogether ({ a.get(), b.get() }, 0.2, 0.1);
-            pumpMessages (120);
-            check (a->getLatencySamples() == 2048 && b->getLatencySamples() == 2048, "Enthallen in einem Player: beide melden " + String (a->getLatencySamples()) + " Samples");
+            settles ([&] { return a->getLatencySamples() == 2048 && b->getLatencySamples() == 2048; }, "Enthallen in einem Player: beide melden " + String (a->getLatencySamples()) + " Samples");
             playTogether ({ a.get(), b.get() }, 0.3, 0.05);
             const auto onset = [] (const AudioBuffer<float>& out) { for (int i = 0; i < out.getNumSamples(); ++i) if (std::abs (out.getSample (0, i)) > 0.03f) return i; return -1; };
             const int first = onset (playTogether ({ a.get() }, 0.4, 0.3)), second = onset (playTogether ({ b.get() }, 0.4, 0.3));
@@ -1336,8 +1361,7 @@ namespace
             playTogether ({ a.get() }, 0.3, 0.05);
             pumpMessages (120);
             playTogether ({ a.get() }, 0.3, 0.05);
-            pumpMessages (60);
-            check (a->getLatencySamples() == 0 && b->getLatencySamples() == 2048, "verlassen: der erste hat wieder keine Latenz");
+            settles ([&] { return a->getLatencySamples() == 0 && b->getLatencySamples() == 2048; }, "verlassen: der erste hat wieder keine Latenz");
         }
 
         // Humanize: je Player andere Zufallswerte
@@ -1381,23 +1405,19 @@ namespace
             const auto load = [] (Player& p, const MemoryBlock& m) { p->setStateInformation (m.getData(), (int) m.getSize()); };
             if (followerFirst)  { load (b, follower); pumpMessages (100); load (a, leader); }
             else                { load (a, leader); load (b, follower); }
-            pumpMessages (200);
-            check (a->getLink().ensemble() == id && b->getLink().ensemble() == id && a->leadsEnsemble() && ! b->leadsEnsemble() && roundToInt (b->hallValue (fieldHall)) == hallAuditorium
-                       && a->ensemblePlayers().size() == 2, String ("Projekt geladen, ") + (followerFirst ? "der zweite zuerst" : "der führende zuerst") + ": verbunden, gleiche Führung, gleicher Saal");
+            settles ([&] { return a->getLink().ensemble() == id && b->getLink().ensemble() == id && a->leadsEnsemble() && ! b->leadsEnsemble() && roundToInt (b->hallValue (fieldHall)) == hallAuditorium && a->ensemblePlayers().size() == 2; }, String ("Projekt geladen, ") + (followerFirst ? "der zweite zuerst" : "der führende zuerst") + ": verbunden, gleiche Führung, gleicher Saal");
 
             // Kopie einer Spur
             auto copy = makePlayer();
             load (copy, leader);
-            pumpMessages (100);
-            check (a->leadsEnsemble() && ! copy->leadsEnsemble() && copy->ensemblePlayers().size() == 3, "kopierte Spur: spielt mit, führt aber nicht");
+            settles ([&] { return a->leadsEnsemble() && ! copy->leadsEnsemble() && copy->ensemblePlayers().size() == 3; }, "kopierte Spur: spielt mit, führt aber nicht");
 
             // nur der zweite Player bleibt übrig: der Saal ist im Projekt gespeichert
             a = nullptr; b = nullptr; copy = nullptr;
             pumpMessages (50);
             auto alone = makePlayer();
             load (alone, follower);
-            pumpMessages (100);
-            check (alone->leadsEnsemble() && get (*alone, "hall") == (float) hallAuditorium && get (*alone, "mode") == 1.0f, "führender Player fehlt im Projekt: der Saal ist trotzdem der gespeicherte");
+            settles ([&] { return alone->leadsEnsemble() && get (*alone, "hall") == (float) hallAuditorium && get (*alone, "mode") == 1.0f; }, "führender Player fehlt im Projekt: der Saal ist trotzdem der gespeicherte");
         }
 
         // Version 0.1.0: ohne Ensemble und ohne Kennung, klingt wie bisher
@@ -1436,12 +1456,20 @@ namespace
             editor->setSize (1440, 900);
             pumpMessages (300);
             auto& stage = *ens::Processor::stageOf (*editor);
-            stage.waitForImage (8000);
-            int labels = 0;
-            Point<float> point;
-            for (int i = 0; i < 48; ++i)
-                labels += stage.labelPoint (i, point) ? 1 : 0;
-            check (labels == 48, "volle Bühne: alle 48 Gruppen in derselben Sektion haben einen Platz (" + String (labels) + ")");
+            const auto labels = [&]
+            {
+                stage.waitForImage (8000);
+                int n = 0;
+                Point<float> point;
+                for (int i = 0; i < 48; ++i)
+                    n += stage.labelPoint (i, point) ? 1 : 0;
+                return n;
+            };
+            // das Zeichnen läuft mit niedriger Priorität: auf einem ausgelasteten Rechner dauert das erste Bild
+            const auto t0 = Time::getMillisecondCounter();
+            waitFor ([&] { return labels() == 48; }, 18 * settleMs);
+            const int found = labels();
+            check (found == 48, "volle Bühne: alle 48 Gruppen in derselben Sektion haben einen Platz (" + String (found) + ", nach " + String ((int) (Time::getMillisecondCounter() - t0)) + " ms)");
             all[1]->editorBeingDeleted (editor.get());
         }
 
@@ -1481,6 +1509,67 @@ namespace
             two.join();
             check (finite, "beitreten und verlassen im laufenden Betrieb: keine Störung");
         }
+    }
+
+    /** Viele zufällige Aktionen mit stockendem Message-Thread: danach muss sich immer derselbe richtige Zustand einstellen. */
+    void testSettling (const File& folder, int rounds)
+    {
+        title ("Zufallsprobe: der richtige Zustand stellt sich immer ein");
+        const auto violin = writeWav (folder, "Violin Settle A4.wav", 440.0);
+        Random rng (4711);
+        std::vector<Player> all;
+        for (int i = 0; i < 4; ++i)
+        {
+            all.push_back (makePlayer());
+            for (int s = 0; s < 3; ++s)
+                all.back()->loadSample (s, violin);
+        }
+        const auto stall = [&] { pumpMessages (rng.nextInt (8)); if (rng.nextInt (3) == 0) Thread::sleep (rng.nextInt (200)); };
+        const uint64 id = EnsembleLink::newEnsembleId();
+        int failed = 0, slowest = 0;
+        for (int round = 0; round < rounds; ++round)
+        {
+            for (auto& p : all)
+                if (rng.nextInt (3) == 0) { if (p->isInEnsemble()) p->leaveEnsemble(); else p->joinEnsemble (id); stall(); }
+            std::vector<ens::Processor*> in;
+            for (auto& p : all)
+                if (p->isInEnsemble()) in.push_back (p.get());
+            // erst wenn alle sich sehen, kann jemand etwas anfassen
+            const auto linked = [&]
+            {
+                int leaders = 0;
+                for (auto* p : in) { leaders += p->leadsEnsemble() ? 1 : 0; if (p->ensemblePlayers().size() != in.size()) return false; }
+                return leaders == (in.empty() ? 0 : 1);
+            };
+            const auto t0 = Time::getMillisecondCounter();
+            bool ok = waitFor (linked, settleMs);
+            int hall = -1;
+            struct Wish { ens::Processor* to; int slot, section; float x; };
+            std::vector<Wish> wishes;
+            if (ok && in.size() > 1)
+            {
+                hall = rng.nextInt (numHalls);
+                in[(size_t) rng.nextInt ((int) in.size())]->setHallValue (fieldHall, (float) hall);
+                for (int k = 0; k < 3; ++k)
+                {
+                    const int from = rng.nextInt ((int) in.size()), to = (from + 1 + rng.nextInt ((int) in.size() - 1)) % (int) in.size();
+                    const Wish w { in[(size_t) to], k, 1 + rng.nextInt (numSections - 1), 0.01f * (float) (rng.nextInt (100) - 50) };
+                    in[(size_t) from]->requestMove (w.to->getLink().id(), { w.slot, true, w.section, w.x, 0.0f, (uint32_t) (round * 8 + k + 1), true });
+                    wishes.push_back (w);
+                    if (rng.nextBool()) stall();
+                }
+                ok = waitFor ([&]
+                {
+                    for (auto* p : in) if (roundToInt (p->hallValue (fieldHall)) != hall) return false;
+                    for (auto& w : wishes)
+                        if (roundToInt (get (*w.to, ens::Processor::slotId (w.slot, "section"))) != w.section || std::abs (get (*w.to, ens::Processor::slotId (w.slot, "dx")) - w.x) > 0.005f) return false;
+                    return true;
+                }, settleMs);
+            }
+            slowest = jmax (slowest, (int) (Time::getMillisecondCounter() - t0));
+            failed += ok ? 0 : 1;
+        }
+        check (failed == 0, String (rounds) + " Runden Beitreten, Verlassen, Saal und Verschieben bei stockendem Ablauf: " + String (failed) + " ohne richtigen Zustand, langsamste " + String (slowest) + " ms");
     }
 
    #ifdef _WIN32
@@ -1548,6 +1637,61 @@ namespace
     }
    #endif
 
+    /** Verbindung ohne Plugin, mehrere Threads mit Vollgas: kein lebender Player darf für weg gehalten werden, kein Saal halb gelesen. */
+    void testLinkThreads()
+    {
+        title ("Verbindung unter Volllast");
+        const auto name = ens::Processor::linkNameForTests() + "Threads";
+        EnsembleLink a (name.toRawUTF8()), b (name.toRawUTF8());
+        const auto id = EnsembleLink::newEnsembleId();
+        EnsembleLink::Hall h;
+        a.join (id, true, h);
+        b.join (id, false, h);
+        a.publish ({});
+        b.publish ({});
+        std::atomic<bool> stop { false };
+        std::thread audio ([&]          // Audio-Thread des führenden: Lebenszeichen und automatisierter Saal
+        {
+            for (int i = 1; ! stop; ++i)
+            {
+                a.setAudioState (true, 77);
+                EnsembleLink::Hall now;
+                for (auto& v : now.v) v = (float) (i % 1000);
+                a.setHall (now);
+                if (i % 64 == 0) std::this_thread::yield();
+            }
+        });
+        for (int latency = 0; latency != 77;)       // erst messen, wenn der andere Thread läuft
+        {
+            bool solo = false;
+            b.readOthers (solo, latency);
+        }
+        int gone = 0, stolen = 0, silent = 0, torn = 0, unread = 0, rounds = 0;
+        const auto end = Time::getMillisecondCounter() + 8000u;
+        while (Time::getMillisecondCounter() < end)
+        {
+            ++rounds;
+            b.setAudioState (false, 0);     // auch der Prüfende lebt: sonst gilt er sich nach 4 s selbst als weg
+            gone += b.players().size() != 2 ? 1 : 0;
+            bool solo = false;
+            int latency = 0;
+            b.readOthers (solo, latency);
+            silent += solo && latency == 77 ? 0 : 1;
+            EnsembleLink::Hall got;
+            if (! b.readHall (got))
+                ++unread;
+            else
+                for (auto v : got.v) if (v != got.v[0]) { ++torn; break; }
+            EnsembleLink::Hall taken;
+            if (b.takeOverIfNeeded (taken) || b.leads()) { ++stolen; b.leave(); a.join (id, true, h); b.join (id, false, h); }
+        }
+        stop = true;
+        audio.join();
+        std::printf ("  [INFO] %d Durchgaenge: fuer weg gehalten %d, Solo/Latenz verpasst %d, Fuehrung faelschlich uebernommen %d, Saal nicht lesbar %d\n", rounds, gone, silent, stolen, unread);
+        check (gone == 0 && silent == 0 && stolen == 0, "ein lebender Player gilt nie als weg");
+        check (torn == 0, "der Saal wird nie halb gelesen");
+    }
+
     /** Ein zweiter Prozess: tritt dem Ensemble bei und spielt, bis er beendet wird (steht für ein ausgelagertes Plugin). */
     int runMember (const String& id, const File& sample)
     {
@@ -1579,7 +1723,8 @@ namespace
         set (*a, "mode", 1.0f);
         a->loadSample (0, violin);
         a->startEnsemble();
-        const auto exe = File::getSpecialLocation (File::currentExecutableFile).getFullPathName();
+        // FH_MEMBER_EXE: Testprogramm einer anderen Version als zweiter Prozess
+        const auto exe = SystemStats::getEnvironmentVariable ("FH_MEMBER_EXE", File::getSpecialLocation (File::currentExecutableFile).getFullPathName());
         const auto start = [&] (ChildProcess& c) { return c.start (StringArray { exe, "--member", String (a->getLink().ensemble()), violin.getFullPathName(), ens::Processor::linkNameForTests() }); };
         const auto step = [&] (int ms)
         {
@@ -1792,6 +1937,10 @@ int main (int argc, char** argv)
     else if (plugins.contains ("--cpu"))
         testCpu (folder);
    #endif
+    else if (plugins.contains ("--link"))
+        testLinkThreads();
+    else if (plugins.contains ("--settling"))
+        testSettling (folder, 150);
     else if (plugins.contains ("--editor"))
         testEditor (folder);
     else if (plugins.isEmpty())
@@ -1805,7 +1954,9 @@ int main (int argc, char** argv)
         testRobustness();
         testLoad();
         testProcessor (folder);
+        testLinkThreads();
         testEnsemble (folder);
+        testSettling (folder, 20);
         testTwoProcesses (folder);
         testEditor (folder);
     }

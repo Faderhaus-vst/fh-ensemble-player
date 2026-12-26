@@ -1156,6 +1156,7 @@ namespace ens
             if (r.player > 0)
             {
                 dragId = (uint32) Random::getSystemRandom().nextInt() | 1u;
+                lastMove.slot = -1;         // noch nichts bewegt
                 return;
             }
             for (auto* n : { "section", "dx", "dy", "pan", "vol" })
@@ -1181,7 +1182,7 @@ namespace ens
             int k = 0;
             for (auto& p : players)
                 if (! p.self && ++k == r.player)
-                    processor.getLink().requestMove (p.id, lastMove);
+                    processor.requestMove (p.id, lastMove);
         }
         void setPlace (int i, int section, Point<float> offset, bool last)
         {

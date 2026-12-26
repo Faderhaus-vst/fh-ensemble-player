@@ -92,6 +92,8 @@ namespace ens
         void updateTrackProperties (const TrackProperties&) override;
 
         //--- Klaviatur -------------------------------------------------------------------
+        /** Bittet einen anderen Player, eine Gruppe zu verschieben. */
+        void requestMove (uint32_t player, const EnsembleLink::Move&);
         void playNote (int note, bool on);
         bool isNoteHeld (int note) const                             { return ((held[(size_t) (note >> 6) & 1].load() >> (note & 63)) & 1) != 0; }
         /** Pegel eines Slots für Anzeige und Figuren, 0 .. 1. */
@@ -148,6 +150,16 @@ namespace ens
         void publishPlayer();
         void applyMove (const EnsembleLink::Move&);
         void endMove();
+
+        // Bitten an andere Player laufen über Briefkästen mit begrenztem Platz: eine neuere kann eine ältere verdrängen, und
+        // stürzt der führende ab, liest niemand sie. Deshalb hier merken, bis das Ergebnis zu sehen ist; ging sie verloren, noch
+        // einmal schicken. Hat inzwischen jemand dasselbe anders gewünscht, gilt der neuere Wunsch.
+        void checkRequests();
+        struct OpenMove { uint32_t player = 0; EnsembleLink::Move move; juce::uint32 sent = 0, until = 0; uint32_t number = 0; };
+        struct OpenHall { bool open = false; float value = 0.0f; juce::uint32 sent = 0, until = 0; uint32_t number = 0, leader = 0; };
+        std::vector<OpenMove> openMoves;
+        std::array<OpenHall, EnsembleLink::hallValues> openHall {};
+        static constexpr juce::uint32 askAgainMs = 150, giveUpMs = 8000;    // länger als ein abgestürzter Player als lebend gilt
 
         struct SlotParams
         {

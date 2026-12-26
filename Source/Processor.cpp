@@ -180,7 +180,7 @@ namespace ens
             // Preset geladen, während ein anderer Player führt: dessen Saal soll sich ändern
             if (! restoring && isInEnsemble() && ! leadsEnsemble() && ! (ownHall() == hallBefore))
                 for (int i = 0; i < numHallFields; ++i)
-                    link->requestHall (i, ownHall().v[i]);
+                    setHallValue ((HallField) i, ownHall().v[i]);
         };
         startTimerHz (30);
     }
@@ -940,9 +940,84 @@ namespace ens
     void Processor::setHallValue (HallField f, float plain)
     {
         if (isInEnsemble() && ! leadsEnsemble())
-            link->requestHall (f, plain);
+        {
+            const auto now = Time::getMillisecondCounter();
+            const auto leader = link->leader();
+            openHall[(size_t) f] = { true, plain, now, now + giveUpMs, link->requestHall (f, plain), leader };
+        }
         else
             setPlain (hallFieldIds[f], plain);
+    }
+
+    void Processor::requestMove (uint32_t player, const EnsembleLink::Move& m)
+    {
+        openMoves.erase (std::remove_if (openMoves.begin(), openMoves.end(), [&] (const OpenMove& o) { return o.player == player && o.move.slot == m.slot; }), openMoves.end());
+        if (! isPositiveAndBelow (m.slot, numSlots))
+            return;
+        const auto number = link->requestMove (player, m);
+        const auto now = Time::getMillisecondCounter();
+        if (m.last)
+            openMoves.push_back ({ player, m, now, now + giveUpMs, number });
+    }
+
+    void Processor::checkRequests()
+    {
+        const auto now = Time::getMillisecondCounter();
+        const auto passed = [now] (uint32 t) { return (int32) (now - t) >= 0; };
+        const auto near = [] (float a, float b, float tolerance) { return std::abs (a - b) <= tolerance; };
+
+        for (auto it = openMoves.begin(); it != openMoves.end();)
+        {
+            const EnsembleLink::Player* target = nullptr;
+            for (auto& p : players)
+                if (p.id == it->player && ! p.self)
+                    target = &p;
+            const auto& m = it->move;
+            bool done = target == nullptr || passed (it->until);
+            if (! done)
+            {
+                const auto& s = target->slots[m.slot];
+                auto* volume = params.getParameter (slotId (m.slot, "vol"));
+                done = m.stage ? s.section == m.section && near (s.x, m.a, 0.002f) && near (s.y, m.b, 0.002f)
+                               : near (s.pan, m.a, 0.011f) && near (volume->convertTo0to1 (s.volumeDb), m.b, 0.01f);
+            }
+            const auto state = done ? EnsembleLink::Asked::replaced : link->moveRequestState (it->player, it->number, m.slot);
+            if (state == EnsembleLink::Asked::replaced)
+            {
+                it = openMoves.erase (it);
+                continue;
+            }
+            if (state == EnsembleLink::Asked::lost && passed (it->sent + askAgainMs))
+            {
+                it->number = link->requestMove (it->player, m);
+                it->sent = now;
+            }
+            ++it;
+        }
+
+        for (int i = 0; i < numHallFields; ++i)
+        {
+            auto& o = openHall[(size_t) i];
+            if (! o.open)
+                continue;
+            auto* p = params.getParameter (hallFieldIds[i]);
+            const float wanted = p->convertTo0to1 (o.value);
+            if (passed (o.until) || near (p->convertTo0to1 (hallValue ((HallField) i)), wanted, 0.002f))
+                o.open = false;
+            else if (leadsEnsemble())           // inzwischen selbst dran: gleich ausführen
+            {
+                p->setValueNotifyingHost (wanted);
+                o.open = false;
+            }
+            else if (const auto state = link->hallRequestState (o.number, o.leader, i); state == EnsembleLink::Asked::replaced)
+                o.open = false;
+            else if (state == EnsembleLink::Asked::lost && passed (o.sent + askAgainMs))
+            {
+                o.leader = link->leader();
+                o.number = link->requestHall (i, o.value);
+                o.sent = now;
+            }
+        }
     }
 
     void Processor::startEnsemble()
@@ -979,6 +1054,8 @@ namespace ens
         if (follow)
             adoptHall (h);
         haveShared = restoredAsLeader = false;
+        openMoves.clear();
+        openHall = {};
         updateEnsemble();
         changed();
     }
@@ -1078,6 +1155,7 @@ namespace ens
         else if (movingDrag != 0 && Time::getMillisecondCounter() - movedAt > 1500)
             endMove();
         players = link->players();
+        checkRequests();
     }
 
     /** Ein anderer Player verschiebt eine Gruppe von hier: ein Zug = ein Undo-Schritt. */

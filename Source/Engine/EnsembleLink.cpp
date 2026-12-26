@@ -203,7 +203,9 @@ namespace ens
 
     bool EnsembleLink::isAlive (const Seat& s) const noexcept
     {
-        return s.owner.load() != 0 && nowMs() - s.beat.load() <= staleAfterMs;
+        // addieren statt abziehen: ein anderer Thread kann das Zeichen gerade eben erneuert haben, dann liegt es nach "jetzt"
+        // und die Differenz wäre riesig - ein lebender Player gälte als weg
+        return s.owner.load() != 0 && nowMs() <= s.beat.load() + staleAfterMs;
     }
 
     bool EnsembleLink::isAliveIn (uint32_t player, uint64_t e) const noexcept
@@ -310,6 +312,7 @@ namespace ens
     void EnsembleLink::leave()
     {
         const uint64_t id = current.exchange (0);
+        haveLastHall.store (false);
         if (auto* s = mySeat())
         {
             s->ensemble.store (0);
@@ -475,7 +478,21 @@ namespace ens
     bool EnsembleLink::readHall (Hall& h) const noexcept
     {
         const auto* r = myRoom();
-        return r != nullptr && r->valid.load() != 0 && readStable (r->seq, r->hall, h);
+        if (r == nullptr || r->valid.load() == 0)
+            return false;
+        if (readStable (r->seq, r->hall, h))
+        {
+            for (int i = 0; i < hallValues; ++i)
+                lastHall[i].store (h.v[i], std::memory_order_relaxed);
+            haveLastHall.store (true, std::memory_order_release);
+            return true;
+        }
+        // Der führende schreibt gerade: lieber den Saal von eben als für einen Block den eigenen
+        if (! haveLastHall.load (std::memory_order_acquire))
+            return false;
+        for (int i = 0; i < hallValues; ++i)
+            h.v[i] = lastHall[i].load (std::memory_order_relaxed);
+        return true;
     }
 
     void EnsembleLink::setAudioState (bool anySolo, int latency) noexcept
@@ -499,7 +516,7 @@ namespace ens
         for (const auto& s : block->seats)
         {
             const uint32_t owner = s.owner.load (std::memory_order_relaxed);
-            if (owner == 0 || owner == playerId || s.ensemble.load (std::memory_order_relaxed) != id || now - s.beat.load (std::memory_order_relaxed) > staleAfterMs)
+            if (owner == 0 || owner == playerId || s.ensemble.load (std::memory_order_relaxed) != id || now > s.beat.load (std::memory_order_relaxed) + staleAfterMs)
                 continue;
             anySolo = anySolo || s.solo.load (std::memory_order_relaxed) != 0;
             latency = std::max (latency, (int) s.latency.load (std::memory_order_relaxed));
@@ -507,15 +524,35 @@ namespace ens
     }
 
     //==============================================================================
-    void EnsembleLink::requestHall (int field, float value)
+    uint32_t EnsembleLink::requestHall (int field, float value)
     {
         auto* r = myRoom();
         if (r == nullptr)
-            return;
+            return 0;
         const Guard g (r->askLock);
         const uint32_t next = r->askSeq.load();
         r->asks[next % 32] = { field, value };
         r->askSeq.store (next + 1);
+        return next;
+    }
+
+    uint32_t EnsembleLink::leader() const noexcept
+    {
+        const auto* r = myRoom();
+        return r != nullptr ? r->leader.load() : 0;
+    }
+
+    EnsembleLink::Asked EnsembleLink::hallRequestState (uint32_t number, uint32_t leaderThen, int field) const
+    {
+        auto* r = myRoom();
+        if (r == nullptr)
+            return Asked::waiting;
+        const Guard g (r->askLock);
+        const uint32_t next = r->askSeq.load(), later = next - number - 1;
+        for (uint32_t i = 0; i < std::min (later, 32u); ++i)
+            if (r->asks[(next - 1 - i) % 32].field == field)
+                return Asked::replaced;
+        return later >= 32 || r->leader.load() != leaderThen ? Asked::lost : Asked::waiting;
     }
 
     bool EnsembleLink::takeHallRequest (int& field, float& value)
@@ -536,16 +573,29 @@ namespace ens
         return true;
     }
 
-    void EnsembleLink::requestMove (uint32_t player, const Move& m)
+    uint32_t EnsembleLink::requestMove (uint32_t player, const Move& m)
     {
         for (auto& s : block->seats)
             if (s.owner.load() == player)
             {
                 const Guard g (s.moveLock);
                 s.move = m;
-                s.moveSeq.fetch_add (1);
-                return;
+                return s.moveSeq.fetch_add (1) + 1;
             }
+        return 0;
+    }
+
+    EnsembleLink::Asked EnsembleLink::moveRequestState (uint32_t player, uint32_t number, int slot) const
+    {
+        for (auto& s : block->seats)
+            if (s.owner.load() == player)
+            {
+                const Guard g (s.moveLock);
+                if (s.moveSeq.load() == number)
+                    return Asked::waiting;
+                return s.move.slot == slot ? Asked::replaced : Asked::lost;
+            }
+        return Asked::lost;
     }
 
     bool EnsembleLink::takeMove (Move& m)

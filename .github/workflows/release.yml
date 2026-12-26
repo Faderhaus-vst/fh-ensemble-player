@@ -39,7 +39,8 @@ jobs:
           & build/PbEnsemblePlayerHostCheck_artefacts/Release/PbEnsemblePlayerHostCheck.exe "$PWD/build/PbEnsemblePlayer_artefacts/Release/VST3/FH Ensemble Player.vst3"
           if ($LASTEXITCODE -ne 0) { throw "Host-Prüfung fehlgeschlagen" }
 
-      - name: Release veröffentlichen
+      # Entwurf: sichtbar erst, wenn auch die Dateien für Linux und Mac dranhängen (gh release edit <tag> --draft=false)
+      - name: Release als Entwurf anlegen
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -49,4 +50,4 @@ jobs:
           $notes = (git tag -l --format='%(contents)' "${{ github.ref_name }}") -join "`n"
           if ([string]::IsNullOrWhiteSpace($notes)) { $notes = "FH Ensemble Player ${{ github.ref_name }}" }
           Set-Content -Path notes.md -Value $notes -Encoding utf8
-          gh release create "${{ github.ref_name }}" FHEnsemblePlayer.vst3.zip --title "FH Ensemble Player ${{ github.ref_name }}" --notes-file notes.md
+          gh release create "${{ github.ref_name }}" FHEnsemblePlayer.vst3.zip --draft --title "FH Ensemble Player ${{ github.ref_name }}" --notes-file notes.md

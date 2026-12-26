@@ -99,9 +99,17 @@ namespace ens
         void readOthers (bool& anySolo, int& latency) const noexcept;
 
         //--- Wünsche -------------------------------------------------------------------------
-        void requestHall (int field, float value);
+        /** Was aus einer Bitte geworden ist: noch nicht überholt, von einer neueren zum selben Ziel ersetzt, oder verdrängt und
+            womöglich nie gelesen (Briefkasten überschrieben, führender Player gewechselt). */
+        enum class Asked { waiting, replaced, lost };
+
+        /** Liefert eine Nummer für hallRequestState. */
+        uint32_t requestHall (int field, float value);
+        Asked hallRequestState (uint32_t number, uint32_t leaderThen, int field) const;
+        uint32_t leader() const noexcept;
         bool takeHallRequest (int& field, float& value);        // nur der führende
-        void requestMove (uint32_t player, const Move&);
+        uint32_t requestMove (uint32_t player, const Move&);
+        Asked moveRequestState (uint32_t player, uint32_t number, int slot) const;
         bool takeMove (Move&);
 
     private:
@@ -123,6 +131,8 @@ namespace ens
         std::atomic<int> seatIndex { -1 }, roomIndex { -1 };
         std::atomic<uint64_t> current { 0 };
         uint64_t joinedAt = 0;
+        mutable std::atomic<float> lastHall[hallValues] {};         // zuletzt vollständig gelesener Saal
+        mutable std::atomic<bool> haveLastHall { false };
         uint32_t handledMove = 0, handledHall = 0;
         Player mine;
 

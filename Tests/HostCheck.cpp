@@ -4,6 +4,7 @@
 //
 //   PbEnsemblePlayerHostCheck.exe "<Pfad>\FH Ensemble Player.vst3" ["<Instrument>.vst3"]
 //   PbEnsemblePlayerHostCheck.exe "<neu>.vst3" --old "<alt>.vst3"     altes Projekt im neuen Plugin: gleicher Klang?
+//   PbEnsemblePlayerHostCheck.exe "<neu>.vst3" --with "<alt>.vst3"    beide Versionen im selben Ensemble
 
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_audio_processors/juce_audio_processors.h>
@@ -147,6 +148,99 @@ static int compareWithOld (pbtest::Report& r, const String& now, const String& o
     return r.finish();
 }
 
+/** Zwei Versionen in einem Ensemble: Latenz und Solo müssen in beide Richtungen ankommen, der Saal vom führenden. */
+static int compareTogether (pbtest::Report& r, const String& now, const String& old)
+{
+    AudioPluginFormatManager formats;
+    formats.addFormat (std::make_unique<VST3PluginFormat>());
+    const auto folder = File::getSpecialLocation (File::tempDirectory).getChildFile ("FhEnsemblePlayerWith");
+    folder.createDirectory();
+    const auto wavFile = folder.getChildFile ("Violin A3.wav");
+    wavFile.deleteFile();
+    {
+        const auto b = pbtest::noise (1.0, 44100.0, 0.3f, 2, 1);
+        WavAudioFormat wav;
+        auto stream = std::make_unique<FileOutputStream> (wavFile);
+        std::unique_ptr<AudioFormatWriter> w (wav.createWriterFor (stream.get(), 44100.0, 2, 24, {}, 0));
+        stream.release();
+        w->writeFromAudioSampleBuffer (b, 0, b.getNumSamples());
+    }
+    const auto open = [&] (const String& path, const String& ensemble, const String& player, bool leads)
+    {
+        OwnedArray<PluginDescription> found;
+        VST3PluginFormat vst3;
+        vst3.findAllTypesForFile (found, path);
+        String error;
+        auto p = found.isEmpty() ? nullptr : formats.createPluginInstance (*found[0], 48000.0, 512, error);
+        if (p == nullptr)
+            return p;
+        p->prepareToPlay (48000.0, 512);
+        XmlElement own ("FHENSEMBLEPLAYER");
+        own.setAttribute ("version", 1);
+        own.setAttribute ("player", player);
+        auto* slot = own.createNewChildElement ("SLOT");
+        slot->setAttribute ("index", 0);
+        slot->setAttribute ("kind", "sample");
+        slot->setAttribute ("name", "Violin A3");
+        slot->setAttribute ("path", wavFile.getFullPathName());
+        auto* e = own.createNewChildElement ("ENSEMBLE");
+        e->setAttribute ("id", ensemble);
+        e->setAttribute ("leads", leads);
+        e->setAttribute ("mode", 1);
+        const auto wrapped = wrapState (own);
+        p->setStateInformation (wrapped.getData(), (int) wrapped.getSize());
+        pumpMessages (300);
+        return p;
+    };
+    const auto set = [] (AudioPluginInstance& p, const String& name, float v)
+    {
+        for (auto* x : p.getParameters())
+            if (x->getName (80) == name)
+                x->setValueNotifyingHost (v);
+    };
+    for (bool newLeads : { true, false })
+    {
+        const String title (newLeads ? "neue Version führt" : "alte Version führt"), id (String (Random::getSystemRandom().nextInt64() & 0x7fffffffffffLL));
+        auto first = open (newLeads ? now : old, id, "111" + id, true), second = open (newLeads ? old : now, id, "222" + id, false);
+        if (! r.check (first != nullptr && second != nullptr, title + ": geladen, " + (first != nullptr && second != nullptr ? first->getPluginDescription().version + " und " + second->getPluginDescription().version : String())))
+            continue;
+        const auto step = [&] (int blocks)
+        {
+            AudioBuffer<float> b (2, 512);
+            for (int i = 0; i < blocks; ++i)
+            {
+                MidiBuffer none;
+                first->processBlock (b, none);
+                second->processBlock (b, none);
+                if (i % 20 == 0) pumpMessages (10);
+            }
+            pumpMessages (200);
+        };
+        const auto peak = [&] (AudioPluginInstance& p) { return play (p, 57, 40, 512); };
+        step (40);
+        const float before = peak (*second);
+        for (auto* p : { first.get(), second.get() })
+        {
+            auto* other = p == first.get() ? second.get() : first.get();
+            const String which (p == first.get() ? "des führenden" : "des anderen");
+            step (400);
+            set (*p, "Slot 1 Solo", 1.0f);
+            step (400);
+            const float quiet = peak (*other), loud = peak (*p);
+            set (*p, "Slot 1 Solo", 0.0f);
+            step (400);
+            r.check (before > 0.01f && quiet < 1.0e-3f && loud > 0.01f && peak (*other) > 0.01f, title + ": Solo " + which + " lässt den anderen schweigen, danach klingt er wieder");
+            set (*p, "Slot 1 De-Reverb", 0.5f);
+            step (40);
+            r.check (p->getLatencySamples() == 2048 && other->getLatencySamples() == 2048, title + ": Latenz " + which + " gilt für beide");
+            set (*p, "Slot 1 De-Reverb", 0.0f);
+            step (400);
+        }
+    }
+    folder.deleteRecursively();
+    return r.finish();
+}
+
 int main (int argc, char** argv)
 {
     ScopedJuceInitialiser_GUI gui;
@@ -160,6 +254,9 @@ int main (int argc, char** argv)
 
     if (argc > 3 && String (argv[2]) == "--old")
         return compareWithOld (r, String::fromUTF8 (argv[1]), String::fromUTF8 (argv[3]));
+
+    if (argc > 3 && String (argv[2]) == "--with")
+        return compareTogether (r, String::fromUTF8 (argv[1]), String::fromUTF8 (argv[3]));
 
     AudioPluginFormatManager formats;
     formats.addFormat (std::make_unique<VST3PluginFormat>());
